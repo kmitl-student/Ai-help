@@ -15,6 +15,11 @@ async function as<T = Record<string, unknown>>(uid: string, sql: string): Promis
   return (await db.query<T>(sql)).rows;
 }
 
+async function asAnon<T = Record<string, unknown>>(sql: string): Promise<T[]> {
+  await db.exec(`reset role; select set_config('request.jwt.claim.sub', '', false); set role anon;`);
+  return (await db.query<T>(sql)).rows;
+}
+
 beforeAll(async () => {
   db = new PGlite();
   await db.exec(`
@@ -25,9 +30,10 @@ beforeAll(async () => {
     grant usage on schema public, auth to authenticated, anon;
   `);
   await db.exec(readFileSync("supabase/migrations/0001_core.sql", "utf8"));
+  // Like a new Supabase project: nothing is granted to the API roles until 0002 runs.
+  await db.exec(`revoke execute on all functions in schema public from public;`);
+  await db.exec(readFileSync("supabase/migrations/0002_grants.sql", "utf8"));
   await db.exec(`
-    grant all on all tables in schema public to authenticated, anon;
-    grant execute on all functions in schema public to authenticated, anon;
     insert into auth.users (id, email, raw_user_meta_data) values ('${A}','a@x','{"full_name":"A"}'),('${B}','b@x','{}'),('${C}','c@x','{}');
   `);
   course = (await as<{ id: string }>(A, `insert into courses (name) values ('Calc') returning id`))[0].id;
@@ -88,5 +94,21 @@ describe("members", () => {
   it("keep their own status separate", async () => {
     await as(B, `insert into assignment_status (assignment_id, status) values ('${asg}', 'doing')`);
     expect((await as<{ status: string }>(A, `select status from assignment_status where assignment_id='${asg}'`))[0].status).toBe("done");
+  });
+});
+
+describe("visitors who are not signed in", () => {
+  it("see public course content only", async () => {
+    expect(await asAnon(`select * from assignments where course_id='${pub}'`)).toHaveLength(1);
+    expect(await asAnon(`select * from assignments where course_id='${course}'`)).toHaveLength(0);
+  });
+  it("cannot read personal or member data", async () => {
+    await expect(asAnon(`select * from assignment_status`)).rejects.toThrow();
+    await expect(asAnon(`select * from course_members`)).rejects.toThrow();
+    await expect(asAnon(`select * from course_invites`)).rejects.toThrow();
+  });
+  it("cannot write or join", async () => {
+    await expect(asAnon(`insert into assignments (course_id, title) values ('${pub}', 'x')`)).rejects.toThrow();
+    await expect(asAnon(`select join_course('${code}')`)).rejects.toThrow();
   });
 });
